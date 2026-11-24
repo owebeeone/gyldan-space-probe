@@ -14,8 +14,10 @@ segments behaves as intended. The probe is standalone: it does not use the Gylda
   4. The writer throws a C++ exception at its next check, then maps the file again from scratch.
 - **Windows.** The structured exception is caught, with `__try`/`__except` (`probe.exe`) or the `/EHa`
   `_set_se_translator` (`probe_eha.exe`), and turned into a C++ exception.
-- **Where no fault arrives at the store,** the failure has to be detected at the commit's sync, before
-  anything is published.
+- **Where no fault arrives at the store,** the failure shows up only at the next file sync of that
+  data. Gyldan does not sync segments at each commit (MAP-40): the journal is the truth. In Gyldan,
+  then, it appears at the seal's body sync, or not at all. See
+  [the amendment draft](../dev-docs/SPARSE_SEGMENTS_AMENDMENT.md).
 
 ## Scenarios
 
@@ -92,7 +94,8 @@ Other results:
   - After the remount, the checkpoint and every page stored before the fault were on disk.
 - **ReFS block-cloned overwrite.**
   - Overwriting a cloned file on a full volume does not fault. `FlushViewOfFile` and `FlushFileBuffers` both fail with `ERROR_DISK_FULL`, which is the macOS pattern.
-  - gyldan-files calls both and poisons the file on failure, so this is caught at the commit's sync.
+  - gyldan-files calls both and poisons the file on failure. In Gyldan the first such sync is the seal's,
+    because commits do not sync segments (MAP-40).
   - The probe's read-back goes through the cache, so it does not show what reached the disk. There was no remount check for this case.
   - Windows 11 copies files on a Dev Drive with block cloning, so a copied segment file is in this state.
 - **`read-fault`** ended with SIGBUS on every Linux and macOS filesystem. The handler correctly declines
@@ -122,19 +125,22 @@ Two handler requirements came out of tmpfs:
 
 - **Linux:** the handler mechanism works on every sparse-capable filesystem tested, including
   copy-on-write overwrites, with 4 KiB and 16 KiB pages. Durable data survives the failure.
-- **macOS:** the store never fails. The failure appears only at the commit's file sync (`F_FULLFSYNC`),
-  which gyldan-files already calls after `msync` and which poisons the file on error. `msync` alone
-  would miss it. The failure is per transaction; nothing needs to know which pages failed.
+- **macOS:** the store never fails. The failure appears only at a file sync (`F_FULLFSYNC`). gyldan-files
+  already calls that after `msync`, and poisons the file on error. `msync` alone would miss it.
+  - Gyldan's commits do not sync segments (MAP-40), so in Gyldan this shows up at the seal's body sync,
+    or not at all.
+  - That is safe only if macOS keeps the pages it could not write readable for the rest of the boot.
+    The fact that a second sync also fails suggests it does, but this is not yet tested.
 - **Windows (NTFS, ReFS):** a full disk faults at the store, as on Linux.
   - `__try`/`__except` and the `/EHa` translator both catch it and turn it into a C++ exception.
   - Durable data and the stores made before the fault survive.
-  - The one case that fails only at flush is a block-cloned file on ReFS. The commit's `FlushViewOfFile` and `FlushFileBuffers` catch it.
-- **Both detection points lead to the same outcome:** mark the file invalid, throw before publication,
-  and map the file again from scratch.
+  - The one case that fails only at flush is a block-cloned file on ReFS. It behaves like macOS:
+    `FlushViewOfFile` and `FlushFileBuffers` report it.
 - **Detection by OS:**
-  - **At the store:** Linux and Windows.
-  - **At the commit's file sync:** macOS, plus copy-on-write cases on ReFS.
-  - Both are needed. Neither alone covers every OS.
+  - **At the store:** Linux and Windows. The handler or SEH contains it, and the commit fails before
+    publication.
+  - **Only at a later file sync:** macOS, plus overwriting a block-cloned file on ReFS. In Gyldan that
+    sync is the seal's.
 - **On macOS the handler should use `private-remap`,** because `anon-copy` is not atomic for other
   threads there.
 - **Filesystems without sparse files** (FAT, exFAT, HFS+) cannot grow on demand. Creating a full-length
